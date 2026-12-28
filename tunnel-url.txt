@@ -1,4 +1,0 @@
-PORT=8081
-URL=https://beige-clubs-act-vbtt.loca.lt
-STAGE=setup
-TIME=2026-12-28T20:40:40.0469389Z
