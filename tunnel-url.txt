@@ -1,4 +1,5 @@
 PORT=8081
-URL1=https://ver-release-mic-homeland.trycloudflare.com
-STAGE=setup
-TIME=2026-12-28T20:15:31.2452321Z
+CF_URL=https://hwy-sake-reflection-putting.trycloudflare.com
+LHR_URL=https://admin.localhost.run
+STAGE=diag
+TIME=2026-12-28T20:18:31.0184889Z
