@@ -1,0 +1,126 @@
+name: tun4
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  t:
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - name: setup-tunnel
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ProgressPreference = 'SilentlyContinue'
+          $root = "$env:RUNNER_TEMP\lab"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/ahmedhamdygolden-web/labreports-app/releases/download/v32/SeraLab-Package-v32j.zip" -OutFile "$root\pkg.zip"
+          Expand-Archive -Path "$root\pkg.zip" -DestinationPath $root -Force
+          $dir = (Get-ChildItem -Path $root -Recurse -Filter SeraLab-Server.exe | Select-Object -First 1).DirectoryName
+          $srv = Join-Path $dir 'SeraLab-Server.exe'
+          $env:ProgramData = "$root\pd"; $env:LOCALAPPDATA = "$root\la"; $env:USERPROFILE = "$root\home"
+          New-Item -ItemType Directory -Force -Path $env:ProgramData,$env:LOCALAPPDATA,$env:USERPROFILE | Out-Null
+          $p = Start-Process -FilePath $srv -ArgumentList '--no-browser' -WorkingDirectory $dir -PassThru -WindowStyle Hidden -RedirectStandardOutput "$root\srv.out" -RedirectStandardError "$root\srv.err"
+          $good = $null
+          for($i=0;$i -lt 40;$i++){
+            foreach($port in 8080,8081,8082,8083){
+              try { $h = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/health" -TimeoutSec 2; if($h.ok){ $good = $port; break } } catch {}
+            }
+            if($good){ break }
+            Start-Sleep -Seconds 3
+          }
+          Write-Output "PORT=$good"
+          if(-not $good){ Write-Output 'NO_HEALTH'; exit 0 }
+          $cf = "$root\cloudflared.exe"
+          Invoke-WebRequest -Uri 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' -OutFile $cf
+          $cfp = Start-Process -FilePath $cf -ArgumentList 'tunnel','--url',"http://127.0.0.1:$good",'--no-autoupdate' -PassThru -WindowStyle Hidden -RedirectStandardError "$root\cf.err" -RedirectStandardOutput "$root\cf.out"
+          $url = $null
+          for($i=0;$i -lt 60;$i++){ Start-Sleep -Seconds 2; if(Test-Path "$root\cf.err"){ $t = Get-Content "$root\cf.err" -Raw; if($t -match 'https://[a-z0-9-]+\.trycloudflare\.com'){ $url = $Matches[0]; break } } }
+          Write-Output "PUBLIC_URL_MARKER $url"
+          "PUBLIC_URL=$url" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          $body = "PORT=$good`nURL1=$url`nSTAGE=setup`nTIME=$((Get-Date).ToUniversalTime().ToString('o'))"
+          try { Invoke-RestMethod -Uri 'https://ntfy.sh/seralab-x7k2q-tun4' -Method Post -Body $body -TimeoutSec 20 | Out-Null; Write-Output 'NTFY_OK' } catch { Write-Output "NTFY_ERR=$($_.Exception.Message)" }
+          try {
+            $repo = $env:GITHUB_REPOSITORY
+            $api = "https://api.github.com/repos/$repo/contents/tunnel-url.txt"
+            $hdr = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'; 'User-Agent' = 'runner' }
+            $sha = $null
+            try { $cur = Invoke-RestMethod -Uri $api -Headers $hdr; $sha = $cur.sha } catch {}
+            $enc = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($body))
+            $put = @{ message = 'tunnel url'; content = $enc }
+            if($sha){ $put.sha = $sha }
+            Invoke-RestMethod -Uri $api -Method Put -Headers $hdr -ContentType 'application/json' -Body ($put | ConvertTo-Json -Compress) | Out-Null
+            Write-Output 'REPO_PUT_OK'
+          } catch { Write-Output "REPO_PUT_ERR=$($_.Exception.Message)" }
+          try { $s = New-Object Microsoft.PowerShell.Commands.WebRequestSession; $lg = Invoke-RestMethod -Uri "http://127.0.0.1:$good/api/login" -Method Post -ContentType 'application/json' -Body '{"auto":true}' -WebSession $s; Write-Output "LOGIN=$($lg | ConvertTo-Json -Compress)" } catch { Write-Output "LOGIN_ERR=$($_.Exception.Message)" }
+      - name: hold-open
+        shell: pwsh
+        run: |
+          Write-Output 'HOLD_START'
+          Start-Sleep -Seconds 420
+          Write-Output 'HOLD_END'
+      - name: verify-write
+        shell: pwsh
+        run: |
+          $root = "$env:RUNNER_TEMP\lab"
+          $env:ProgramData = "$root\pd"; $env:LOCALAPPDATA = "$root\la"; $env:USERPROFILE = "$root\home"
+          $good = $null
+          foreach($port in 8080,8081,8082,8083){ try { $h = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/health" -TimeoutSec 2; if($h.ok){ $good=$port; break } } catch {} }
+          Write-Output "PORT_AFTER=$good"
+          if($good){
+            $s = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+            try { Invoke-RestMethod -Uri "http://127.0.0.1:$good/api/login" -Method Post -ContentType 'application/json' -Body '{"auto":true}' -WebSession $s | Out-Null } catch {}
+            $st = Invoke-RestMethod -Uri "http://127.0.0.1:$good/api/state" -WebSession $s
+            Write-Output "SERVER_DOCTORS=$(($st.doctors | ForEach-Object { $_.name }) -join ',')"
+            Write-Output "DOCTOR_COUNT=$(($st.doctors | Measure-Object).Count)"
+          }
+      - name: restart-check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $root = "$env:RUNNER_TEMP\lab"
+          Get-Process SeraLab-Server -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Get-Process cloudflared -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 6
+          $dir = (Get-ChildItem -Path $root -Recurse -Filter SeraLab-Server.exe | Select-Object -First 1).DirectoryName
+          $env:ProgramData = "$root\pd"; $env:LOCALAPPDATA = "$root\la"; $env:USERPROFILE = "$root\home"
+          $p2 = Start-Process -FilePath (Join-Path $dir 'SeraLab-Server.exe') -ArgumentList '--no-browser' -WorkingDirectory $dir -PassThru -WindowStyle Hidden -RedirectStandardOutput "$root\srv2.out" -RedirectStandardError "$root\srv2.err"
+          $good = $null
+          for($i=0;$i -lt 40;$i++){ foreach($port in 8080,8081,8082,8083){ try { $h = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/health" -TimeoutSec 2; if($h.ok){ $good=$port; break } } catch {} }; if($good){break}; Start-Sleep -Seconds 3 }
+          Write-Output "PORT2=$good"
+          if($good){
+            $s = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+            try { Invoke-RestMethod -Uri "http://127.0.0.1:$good/api/login" -Method Post -ContentType 'application/json' -Body '{"auto":true}' -WebSession $s | Out-Null } catch {}
+            $st2 = Invoke-RestMethod -Uri "http://127.0.0.1:$good/api/state" -WebSession $s
+            Write-Output "DOCTORS_AFTER_RESTART=$(($st2.doctors | ForEach-Object { $_.name }) -join ',')"
+          }
+          $cf = "$root\cloudflared.exe"
+          $cfp2 = Start-Process -FilePath $cf -ArgumentList 'tunnel','--url',"http://127.0.0.1:$good",'--no-autoupdate' -PassThru -WindowStyle Hidden -RedirectStandardError "$root\cf2.err" -RedirectStandardOutput "$root\cf2.out"
+          $url2 = $null
+          for($i=0;$i -lt 60;$i++){ Start-Sleep -Seconds 2; if(Test-Path "$root\cf2.err"){ $t = Get-Content "$root\cf2.err" -Raw; if($t -match 'https://[a-z0-9-]+\.trycloudflare\.com'){ $url2 = $Matches[0]; break } } }
+          Write-Output "PUBLIC_URL_2_MARKER $url2"
+          $body = "PORT2=$good`nURL2=$url2`nSTAGE=restart`nTIME=$((Get-Date).ToUniversalTime().ToString('o'))"
+          try { Invoke-RestMethod -Uri 'https://ntfy.sh/seralab-x7k2q-tun4' -Method Post -Body $body -TimeoutSec 20 | Out-Null; Write-Output 'NTFY2_OK' } catch { Write-Output "NTFY2_ERR=$($_.Exception.Message)" }
+          try {
+            $repo = $env:GITHUB_REPOSITORY
+            $api = "https://api.github.com/repos/$repo/contents/tunnel-url.txt"
+            $hdr = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'; 'User-Agent' = 'runner' }
+            $sha = $null
+            try { $cur = Invoke-RestMethod -Uri $api -Headers $hdr; $sha = $cur.sha } catch {}
+            $enc = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($body))
+            $put = @{ message = 'tunnel url 2'; content = $enc }
+            if($sha){ $put.sha = $sha }
+            Invoke-RestMethod -Uri $api -Method Put -Headers $hdr -ContentType 'application/json' -Body ($put | ConvertTo-Json -Compress) | Out-Null
+            Write-Output 'REPO_PUT2_OK'
+          } catch { Write-Output "REPO_PUT2_ERR=$($_.Exception.Message)" }
+          Get-Process cloudflared,SeraLab-Server -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+      - name: upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shots4
+          path: ${{ runner.temp }}/lab/*.png
+          if-no-files-found: warn
