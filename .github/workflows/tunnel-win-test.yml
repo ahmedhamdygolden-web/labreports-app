@@ -4,6 +4,8 @@ jobs:
   test:
     runs-on: windows-latest
     continue-on-error: true
+    permissions:
+      contents: write
     timeout-minutes: 40
     steps:
       - name: setup + run app + quick tunnel
@@ -36,6 +38,13 @@ jobs:
           for($i=0;$i -lt 60;$i++){ Start-Sleep -Seconds 2; if(Test-Path $log){ $t=Get-Content $log -Raw; if($t -match 'https://[a-z0-9-]+\.trycloudflare\.com'){ $url=$Matches[0]; break } } }
           Write-Output "TUNNEL_URL=$url"
           "TUNNEL_URL=$url" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          if($url){
+            $body = @{ message = "tunnel url"; content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($url)); branch = "main" } | ConvertTo-Json
+            try {
+              Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/contents/tunnel-url.txt" -Method Put -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN"; 'User-Agent'='actions' } -Body $body -ContentType 'application/json'
+              Write-Output 'URL_COMMITTED'
+            } catch { Write-Output "URL_COMMIT_ERR=$($_.Exception.Message)" }
+          }
           if(-not $url){ Write-Output 'NO_URL'; exit 0 }
           # public reachability from this machine (goes out to Cloudflare and back)
           try { $pub = Invoke-WebRequest -Uri $url -TimeoutSec 30; Write-Output "PUBLIC_STATUS=$($pub.StatusCode) LEN=$($pub.Content.Length)" } catch { Write-Output "PUBLIC_ERR=$($_.Exception.Message)" }
