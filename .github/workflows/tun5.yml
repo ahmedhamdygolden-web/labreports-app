@@ -1,0 +1,81 @@
+name: tun5
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  t:
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - name: diag
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ProgressPreference = 'SilentlyContinue'
+          $root = "$env:RUNNER_TEMP\lab"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/ahmedhamdygolden-web/labreports-app/releases/download/v32/SeraLab-Package-v32j.zip" -OutFile "$root\pkg.zip"
+          Expand-Archive -Path "$root\pkg.zip" -DestinationPath $root -Force
+          $dir = (Get-ChildItem -Path $root -Recurse -Filter SeraLab-Server.exe | Select-Object -First 1).DirectoryName
+          $env:ProgramData = "$root\pd"; $env:LOCALAPPDATA = "$root\la"; $env:USERPROFILE = "$root\home"
+          New-Item -ItemType Directory -Force -Path $env:ProgramData,$env:LOCALAPPDATA,$env:USERPROFILE | Out-Null
+          $p = Start-Process -FilePath (Join-Path $dir 'SeraLab-Server.exe') -ArgumentList '--no-browser' -WorkingDirectory $dir -PassThru -WindowStyle Hidden -RedirectStandardOutput "$root\srv.out" -RedirectStandardError "$root\srv.err"
+          $good = $null
+          for($i=0;$i -lt 40;$i++){ foreach($port in 8080,8081,8082,8083){ try { $h = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/health" -TimeoutSec 2; if($h.ok){ $good=$port; break } } catch {} }; if($good){break}; Start-Sleep -Seconds 3 }
+          Write-Output "PORT=$good"
+          # --- A: cloudflared quick tunnel + diagnostics ---
+          $cf = "$root\cloudflared.exe"
+          try { Invoke-WebRequest -Uri 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' -OutFile $cf -TimeoutSec 120; Write-Output 'CF_DOWNLOAD_OK' } catch { Write-Output "CF_DOWNLOAD_ERR=$($_.Exception.Message)" }
+          if(Test-Path $cf){
+            $cfp = Start-Process -FilePath $cf -ArgumentList 'tunnel','--url',"http://127.0.0.1:$good",'--no-autoupdate','--loglevel','debug' -PassThru -WindowStyle Hidden -RedirectStandardError "$root\cf.err" -RedirectStandardOutput "$root\cf.out"
+            Start-Sleep -Seconds 45
+            $cfout = ''; if(Test-Path "$root\cf.err"){ $cfout = Get-Content "$root\cf.err" -Raw }
+            $url = $null
+            if($cfout -match 'https://[a-z0-9-]+\.trycloudflare\.com'){ $url = $Matches[0] }
+            Write-Output "CF_URL=$url"
+            Write-Output '---CF_ERR_BEGIN---'
+            ($cfout -split "`n" | Select-Object -Last 45) | ForEach-Object { Write-Output $_ }
+            Write-Output '---CF_ERR_END---'
+            if($url){
+              $hn = ($url -replace 'https://','')
+              try { $d = Invoke-RestMethod -Uri "https://cloudflare-dns.com/dns-query?name=$hn&type=A" -Headers @{accept='application/dns-json'} -TimeoutSec 20; Write-Output "CF_DNS_STATUS=$($d.Status)" } catch { Write-Output "CF_DNS_ERR=$($_.Exception.Message)" }
+            }
+            try { $rdy = Invoke-RestMethod -Uri 'http://127.0.0.1:20241/ready' -TimeoutSec 5; Write-Output 'CF_READY=ok' } catch { Write-Output "CF_READY_ERR=$($_.Exception.Message)" }
+          }
+          # --- B: ssh tunnels ---
+          $ssh = 'C:\Windows\System32\OpenSSH\ssh.exe'
+          $out1 = "$root\lhr.txt"
+          $a = Start-Process -FilePath $ssh -ArgumentList '-o','StrictHostKeyChecking=no','-o','UserKnownHostsFile=NUL','-o','ServerAliveInterval=20','-R',"80:localhost:$good",'nokey@localhost.run' -PassThru -WindowStyle Hidden -RedirectStandardOutput $out1 -RedirectStandardError "$root\lhr.err"
+          Start-Sleep -Seconds 35
+          $t1 = ''; if(Test-Path $out1){ $t1 += (Get-Content $out1 -Raw) }; if(Test-Path "$root\lhr.err"){ $t1 += (Get-Content "$root\lhr.err" -Raw) }
+          $u1 = $null
+          if($t1 -match 'https://[a-zA-Z0-9.-]+\.(lhr\.life|localhost\.run)'){ $u1 = $Matches[0] }
+          Write-Output "LHR_URL=$u1"
+          Write-Output '---LHR_BEGIN---'; ($t1 -split "`n" | Select-Object -Last 20) | ForEach-Object { Write-Output $_ }; Write-Output '---LHR_END---'
+          if(-not $u1){
+            $out2 = "$root\pg.txt"
+            $b = Start-Process -FilePath $ssh -ArgumentList '-p','443','-o','StrictHostKeyChecking=no','-o','UserKnownHostsFile=NUL','-o','ServerAliveInterval=20','-R',"0:localhost:$good",'a.pinggy.io' -PassThru -WindowStyle Hidden -RedirectStandardOutput $out2 -RedirectStandardError "$root\pg.err"
+            Start-Sleep -Seconds 35
+            $t2 = ''; if(Test-Path $out2){ $t2 += (Get-Content $out2 -Raw) }; if(Test-Path "$root\pg.err"){ $t2 += (Get-Content "$root\pg.err" -Raw) }
+            $u2 = $null
+            if($t2 -match 'https://[a-zA-Z0-9.-]+\.(pinggy\.link|pinggy\.io|a\.pinggy\.io)'){ $u2 = $Matches[0] }
+            Write-Output "PINGGY_URL=$u2"
+            Write-Output '---PG_BEGIN---'; ($t2 -split "`n" | Select-Object -Last 20) | ForEach-Object { Write-Output $_ }; Write-Output '---PG_END---'
+          }
+          $body = "PORT=$good`nCF_URL=$url`nLHR_URL=$u1`nSTAGE=diag`nTIME=$((Get-Date).ToUniversalTime().ToString('o'))"
+          try { Invoke-RestMethod -Uri 'https://ntfy.sh/seralab-x7k2q-tun5' -Method Post -Body $body -TimeoutSec 20 | Out-Null; Write-Output 'NTFY_OK' } catch { Write-Output "NTFY_ERR=$($_.Exception.Message)" }
+          try {
+            $api = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/contents/tunnel-url.txt"
+            $hdr = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'; 'User-Agent' = 'runner' }
+            $sha = $null
+            try { $cur = Invoke-RestMethod -Uri $api -Headers $hdr; $sha = $cur.sha } catch {}
+            $enc = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($body))
+            $put = @{ message = 'tunnel diag'; content = $enc }
+            if($sha){ $put.sha = $sha }
+            Invoke-RestMethod -Uri $api -Method Put -Headers $hdr -ContentType 'application/json' -Body ($put | ConvertTo-Json -Compress) | Out-Null
+            Write-Output 'REPO_PUT_OK'
+          } catch { Write-Output "REPO_PUT_ERR=$($_.Exception.Message)" }
+          Start-Sleep -Seconds 240
+          Write-Output 'DIAG_END'
