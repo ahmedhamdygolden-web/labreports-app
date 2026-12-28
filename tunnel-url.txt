@@ -1,0 +1,4 @@
+PORT=8081
+URL1=https://ver-release-mic-homeland.trycloudflare.com
+STAGE=setup
+TIME=2026-12-28T20:15:31.2452321Z
