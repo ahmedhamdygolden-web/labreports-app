@@ -1,5 +1,0 @@
-PORT=8081
-CF_URL=https://hwy-sake-reflection-putting.trycloudflare.com
-LHR_URL=https://admin.localhost.run
-STAGE=diag
-TIME=2026-12-28T20:18:31.0184889Z
